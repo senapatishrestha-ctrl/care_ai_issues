@@ -470,7 +470,7 @@ def _populate_shared_clinical_context(
         for observation, name, value in obs_list
     ]
 
-       devices = _patient_devices(patient)
+    devices = _patient_devices(patient)
     if devices:
         payload["devices"] = [
             _clean(
