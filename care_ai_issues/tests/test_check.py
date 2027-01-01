@@ -319,3 +319,168 @@ class ContextTests(AiIssuesTestBase):
         self.assertEqual(context.new_refs, {"N1"})
         self.assertEqual(context.refs["M1"].external_id, aspirin.external_id)
         self.assertEqual(context.refs["A1"].external_id, allergy.external_id)
+from care.emr.models.service_request import ServiceRequest
+from care_ai_issues.context import build_service_request_context
+from care_ai_issues.service import run_service_request_check
+
+
+class ServiceRequestCheckTests(AiIssuesTestBase):
+    def create_service_request(self, title="MRI Brain", code="70551", **kwargs):
+        data = {
+            "patient": self.patient,
+            "encounter": self.encounter,
+            "status": "active",
+            "intent": "order",
+            "category": "imaging",
+            "priority": "routine",
+            "do_not_perform": False,
+            "title": title,
+            "code": {
+                "system": "http://loinc.org",
+                "code": code,
+                "display": title,
+            },
+            **kwargs,
+        }
+        return baker.make(ServiceRequest, **data)
+
+    def mock_sr_model(self, make_findings):
+        def fake(payload):
+            self.sr_payload = payload
+            return outcome(*make_findings(payload))
+
+        return patch(
+            "care_ai_issues.service.check_service_request", side_effect=fake
+        )
+
+    def test_service_request_trigger_queues_after_commit(self):
+        with patch("care_ai_issues.tasks.check_service_request.delay") as delay:
+            with self.captureOnCommitCallbacks(execute=False) as callbacks:
+                sr = self.create_service_request(status="draft")
+            delay.assert_not_called()
+            for callback in callbacks:
+                callback()
+        delay.assert_called_once_with(sr.id)
+
+    def test_mri_with_pacemaker_raises_high_severity_issue(self):
+        from care.emr.models.device import Device
+
+        device = baker.make(
+            Device,
+            patient=self.patient,
+            status="active",
+            registered_name="Cardiac Pacemaker",
+        )
+        mri = self.create_service_request(title="MRI Brain", code="70551")
+        note = (
+            "**MRI contraindicated with cardiac pacemaker**\n\n"
+            "Magnetic fields can cause pacemaker malfunction. "
+            "Use an alternative imaging modality."
+        )
+        with self.mock_sr_model(
+            lambda payload: [
+                Finding(
+                    category="COND",
+                    severity="high",
+                    note=note,
+                    refs=[
+                        payload["new_orders"][0]["ref"],
+                        payload["devices"][0]["ref"],
+                    ],
+                )
+            ]
+        ):
+            issues = run_service_request_check(mri.id)
+
+        self.assertEqual(len(issues), 1)
+        issue = DetectedIssue.objects.get(external_id=issues[0].external_id)
+        self.assertEqual((issue.category, issue.severity), ("COND", "high"))
+        self.assertEqual(issue.note, note)
+        self.assertEqual(issue.meta["service_request"], str(mri.external_id))
+        self.assertCountEqual(
+            issue.resources.values_list("resource_type", "resource_id"),
+            [
+                ("service_request", mri.external_id),
+                ("device", device.external_id),
+            ],
+        )
+
+    def test_xray_in_pregnancy_raises_issue(self):
+        preg_condition = baker.make(
+            "emr.Condition",
+            patient=self.patient,
+            encounter=self.encounter,
+            clinical_status="active",
+            verification_status="confirmed",
+            code={
+                "system": "http://snomed.info",
+                "code": "77386006",
+                "display": "Pregnancy",
+            },
+        )
+        xray = self.create_service_request(title="Chest X-Ray", code="399208008")
+        note = (
+            "**Chest X-Ray involves ionizing radiation during pregnancy**\n\n"
+            "Fetal radiation exposure risk. "
+            "Consider ultrasound or shield abdomen if clinically essential."
+        )
+        with self.mock_sr_model(
+            lambda payload: [
+                Finding(
+                    category="PREG",
+                    severity="moderate",
+                    note=note,
+                    refs=[
+                        payload["new_orders"][0]["ref"],
+                        payload["conditions"][0]["ref"],
+                    ],
+                )
+            ]
+        ):
+            issues = run_service_request_check(xray.id)
+
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].category, "PREG")
+        self.assertIn("pregnancy_status", self.sr_payload["patient"])
+        self.assertCountEqual(
+            issues[0].resources.values_list("resource_type", "resource_id"),
+            [
+                ("service_request", xray.external_id),
+                ("condition", preg_condition.external_id),
+            ],
+        )
+
+    def test_safe_test_raises_nothing_and_repeats_are_skipped(self):
+        cbc = self.create_service_request(title="Complete Blood Count", code="58410-2")
+        with self.mock_sr_model(lambda payload: []):
+            self.assertEqual(run_service_request_check(cbc.id), [])
+
+        # Dismissed or already-raised issue is not raised again on re-check.
+        note = "**Repeated test warning**\n\nAlready reviewed."
+        with self.mock_sr_model(
+            lambda payload: [
+                Finding(
+                    category="COND",
+                    severity="moderate",
+                    note=note,
+                    refs=[payload["new_orders"][0]["ref"]],
+                )
+            ]
+        ):
+            first = run_service_request_check(cbc.id)
+        self.assertEqual(len(first), 1)
+        first[0].status = "entered_in_error"
+        first[0].save()
+
+        with self.mock_sr_model(
+            lambda payload: [
+                Finding(
+                    category="COND",
+                    severity="moderate",
+                    note=note,
+                    refs=[payload["new_orders"][0]["ref"]],
+                )
+            ]
+        ):
+            second = run_service_request_check(cbc.id)
+        self.assertEqual(second, [])

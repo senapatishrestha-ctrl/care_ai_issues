@@ -1,4 +1,4 @@
-"""Checks one prescription and saves what the model finds as detected issues."""
+"""Checks one prescription or service request and saves detected issues."""
 
 import logging
 import time
@@ -12,13 +12,19 @@ from care.emr.models.medication_request import (
     MedicationRequest,
     MedicationRequestPrescription,
 )
+from care.emr.models.service_request import ServiceRequest
 from care.users.models import User
-from care_ai_issues.claude import ClaudeOutcome, check_prescription
+from care_ai_issues.claude import (
+    ClaudeOutcome,
+    check_prescription,
+    check_service_request,
+)
 from care_ai_issues.context import (
     CHECKED_STATUSES,
     CheckContext,
     ExistingIssue,
     build_context,
+    build_service_request_context,
     existing_issue_identities,
 )
 from care_ai_issues.settings import plugin_settings
@@ -72,14 +78,12 @@ def prescription_orders(prescription) -> list[MedicationRequest]:
         .select_related("requested_product")
         .order_by("id")
     )
-
-
 def save_findings(
-    prescription: MedicationRequestPrescription,
+    encounter: Encounter,
     context: CheckContext,
     outcome: ClaudeOutcome,
+    meta_extra: dict,
 ) -> list[DetectedIssue]:
-    encounter = prescription.encounter
     issues = []
     author = None
     with transaction.atomic():
@@ -112,7 +116,7 @@ def save_findings(
                     "source": SOURCE,
                     "model": outcome.model,
                     "request_id": outcome.request_id,
-                    "prescription": str(prescription.external_id),
+                    **meta_extra,
                 },
                 created_by=author,
                 updated_by=author,
@@ -150,11 +154,50 @@ def run_check(prescription_id: int) -> list[DetectedIssue]:
     started = time.monotonic()
     context = build_context(prescription.encounter, orders)
     outcome = check_prescription(context.payload)
-    issues = save_findings(prescription, context, outcome)
+    issues = save_findings(
+        prescription.encounter,
+        context,
+        outcome,
+        {"prescription": str(prescription.external_id)},
+    )
     logger.info(
         "AI check of prescription %s: %s findings, %s issues raised, "
         "%s ms in total, %s ms in %s",
         prescription.external_id,
+        len(outcome.findings),
+        len(issues),
+        int((time.monotonic() - started) * 1000),
+        outcome.latency_ms,
+        outcome.model,
+    )
+    return issues
+
+
+def run_service_request_check(service_request_id: int) -> list[DetectedIssue]:
+    service_request = (
+        ServiceRequest.objects.select_related("encounter__patient")
+        .filter(
+            id=service_request_id,
+            status__in=CHECKED_STATUSES,
+            do_not_perform=False,
+        )
+        .first()
+    )
+    if service_request is None or service_request.encounter is None:
+        return []
+    started = time.monotonic()
+    context = build_service_request_context(service_request.encounter, service_request)
+    outcome = check_service_request(context.payload)
+    issues = save_findings(
+        service_request.encounter,
+        context,
+        outcome,
+        {"service_request": str(service_request.external_id)},
+    )
+    logger.info(
+        "AI check of service request %s: %s findings, %s issues raised, "
+        "%s ms in total, %s ms in %s",
+        service_request.external_id,
         len(outcome.findings),
         len(issues),
         int((time.monotonic() - started) * 1000),

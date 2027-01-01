@@ -1,5 +1,6 @@
 """
-Builds the part of the patient record the model checks a prescription against.
+Builds the part of the patient record the model checks a prescription or
+service request against.
 
 Every record gets a short reference ("N1", "A2", ...) that the model cites in its
 findings. Short references cost fewer tokens than UUIDs, and the model can only
@@ -23,6 +24,7 @@ from care.emr.models.encounter import Encounter
 from care.emr.models.medication_request import MedicationRequest
 from care.emr.models.medication_statement import MedicationStatement
 from care.emr.models.observation import Observation
+from care.emr.models.service_request import ServiceRequest
 from care.utils.time_util import care_now
 
 # Orders in these statuses are, or may become, current therapy.
@@ -33,6 +35,7 @@ MAX_OTHER_ORDERS = 100
 MAX_HOME_MEDICATIONS = 50
 MAX_ALLERGIES = 50
 MAX_CONDITIONS = 50
+MAX_DEVICES = 50
 MAX_EXISTING_ISSUES = 50
 OBSERVATION_SCAN_LIMIT = 300
 OBSERVATION_LOOKBACK_DAYS = 30
@@ -59,11 +62,8 @@ TIMING_UNITS = {
 @dataclass(frozen=True)
 class RecordRef:
     ref: str
-    # A DetectedIssueResourceType value, or None for records an issue cannot link.
     resource_type: str | None
     external_id: UUID | None
-    # Records with the same identity are the same thing for deduplication:
-    # two orders of one drug, or one allergy.
     identity: str
 
 
@@ -225,14 +225,11 @@ class _RefBuilder:
     def add(self, prefix, resource_type, external_id, identity):
         self.counters[prefix] = self.counters.get(prefix, 0) + 1
         ref = f"{prefix}{self.counters[prefix]}"
-        # A record with no identity of its own only matches itself.
         identity = identity or f"{resource_type or 'record'}:{external_id or ref}"
         self.refs[ref] = RecordRef(ref, resource_type, external_id, identity)
         if external_id is not None:
             self.by_external_id[external_id] = ref
         return ref
-
-
 def _order(ref, request: MedicationRequest, encounter: Encounter):
     return _clean(
         {
@@ -251,6 +248,25 @@ def _order(ref, request: MedicationRequest, encounter: Encounter):
             else None,
             "other_encounter": request.encounter_id != encounter.id,
             "note": _truncate(request.note),
+        }
+    )
+
+
+def _service_order(ref, service_request: ServiceRequest):
+    return _clean(
+        {
+            "ref": ref,
+            "test": service_request.title
+            or _display(service_request.code)
+            or "unnamed test",
+            "code": (service_request.code or {}).get("code"),
+            "status": service_request.status,
+            "intent": service_request.intent,
+            "priority": service_request.priority,
+            "category": service_request.category,
+            "body_site": _display(service_request.body_site),
+            "patient_instruction": _truncate(service_request.patient_instruction),
+            "note": _truncate(service_request.note),
         }
     )
 
@@ -306,6 +322,34 @@ def _observations(patient):
             return
 
 
+def _patient_devices(patient):
+    """Loads implanted/associated patient devices if the Device model exists."""
+    try:
+        from care.emr.models.device import Device
+    except ImportError:
+        return []
+    if not hasattr(Device, "patient"):
+        return []
+    qs = Device.objects.filter(patient=patient)
+    if hasattr(Device, "status"):
+        qs = qs.exclude(status__in=("inactive", "entered_in_error"))
+    return list(qs.order_by("-created_date")[:MAX_DEVICES])
+
+
+def _pregnancy_status(patient, conditions, observations):
+    """Extracts explicit pregnancy indicator from patient, conditions, or observations."""
+    for attr in ("is_pregnant", "pregnant", "pregnancy_status"):
+        val = getattr(patient, attr, None)
+        if val not in (None, False, ""):
+            return val
+    for cond in conditions:
+        name = (_display(cond.code) or "").lower()
+        if "pregnan" in name:
+            return _display(cond.code)
+    for _, name, value in observations:
+        if "pregnan" in name.lower():
+            return f"{name}: {value}"
+    return None
 def load_existing_issues(encounter: Encounter) -> list[tuple[DetectedIssue, list]]:
     """The issues of the encounter, each with its linked records."""
     issues = list(
@@ -343,6 +387,126 @@ def existing_issue_identities(encounter: Encounter) -> list[ExistingIssue]:
                 identities.add(identity)
         existing.append(ExistingIssue(issue.category, frozenset(identities)))
     return existing
+
+
+def _populate_shared_clinical_context(
+    patient, encounter: Encounter, builder: _RefBuilder, payload: dict
+):
+    allergies = (
+        AllergyIntolerance.objects.filter(
+            patient=patient, clinical_status__in=ALLERGY_STATUSES
+        )
+        .exclude(verification_status__in=EXCLUDED_VERIFICATION)
+        .order_by("-created_date")[:MAX_ALLERGIES]
+    )
+    payload["allergies"] = [
+        _clean(
+            {
+                "ref": builder.add(
+                    "A",
+                    "allergy_intolerance",
+                    allergy.external_id,
+                    f"allergy_intolerance:{allergy.external_id}",
+                ),
+                "substance": _display(allergy.code),
+                "type": allergy.allergy_intolerance_type,
+                "category": allergy.category,
+                "criticality": allergy.criticality,
+                "verification": allergy.verification_status,
+                "note": _truncate(allergy.note),
+            }
+        )
+        for allergy in allergies
+    ]
+
+    conditions = list(
+        Condition.objects.filter(
+            patient=patient, clinical_status__in=CONDITION_STATUSES
+        )
+        .exclude(verification_status__in=EXCLUDED_VERIFICATION)
+        .order_by("-created_date")[:MAX_CONDITIONS]
+    )
+    payload["conditions"] = [
+        _clean(
+            {
+                "ref": builder.add(
+                    "C",
+                    "condition",
+                    condition.external_id,
+                    f"condition:{condition.external_id}",
+                ),
+                "name": _display(condition.code),
+                "category": condition.category,
+                "severity": condition.severity,
+                "status": condition.clinical_status,
+                "verification": condition.verification_status,
+                "note": _truncate(condition.note),
+            }
+        )
+        for condition in conditions
+    ]
+
+    obs_list = list(_observations(patient))
+    payload["observations"] = [
+        _clean(
+            {
+                "ref": builder.add(
+                    "L",
+                    "observation",
+                    observation.external_id,
+                    f"observation:{observation.external_id}",
+                ),
+                "name": name,
+                "value": value,
+                "interpretation": _display(observation.interpretation),
+                "date": observation.effective_datetime.date().isoformat(),
+            }
+        )
+        for observation, name, value in obs_list
+    ]
+
+    devices = _patient_devices(patient)
+    if devices:
+        payload["devices"] = [
+            _clean(
+                {
+                    "ref": builder.add(
+                        "D",
+                        "device",
+                        getattr(device, "external_id", None),
+                        f"device:{getattr(device, 'external_id', device.id)}",
+                    ),
+                    "name": getattr(device, "registered_name", None)
+                    or _display(getattr(device, "type", None))
+                    or getattr(device, "name", None),
+                    "type": _display(getattr(device, "type", None)),
+                    "status": getattr(device, "status", None),
+                    "note": _truncate(getattr(device, "note", None)),
+                }
+            )
+            for device in devices
+        ]
+
+    pregnancy = _pregnancy_status(patient, conditions, obs_list)
+    if pregnancy:
+        payload["patient"]["pregnancy_status"] = pregnancy
+
+    payload["existing_issues"] = [
+        _clean(
+            {
+                "category": issue.category,
+                "severity": issue.severity,
+                "status": issue.status,
+                "note": _truncate(issue.note),
+                "refs": [
+                    builder.by_external_id[resource.resource_id]
+                    for resource in resources
+                    if resource.resource_id in builder.by_external_id
+                ],
+            }
+        )
+        for issue, resources in load_existing_issues(encounter)
+    ]
 
 
 def build_context(
@@ -413,92 +577,26 @@ def build_context(
         for statement in statements
     ]
 
-    allergies = (
-        AllergyIntolerance.objects.filter(
-            patient=patient, clinical_status__in=ALLERGY_STATUSES
-        )
-        .exclude(verification_status__in=EXCLUDED_VERIFICATION)
-        .order_by("-created_date")[:MAX_ALLERGIES]
-    )
-    payload["allergies"] = [
-        _clean(
-            {
-                "ref": builder.add(
-                    "A",
-                    "allergy_intolerance",
-                    allergy.external_id,
-                    f"allergy_intolerance:{allergy.external_id}",
-                ),
-                "substance": _display(allergy.code),
-                "type": allergy.allergy_intolerance_type,
-                "category": allergy.category,
-                "criticality": allergy.criticality,
-                "verification": allergy.verification_status,
-                "note": _truncate(allergy.note),
-            }
-        )
-        for allergy in allergies
-    ]
-
-    conditions = (
-        Condition.objects.filter(
-            patient=patient, clinical_status__in=CONDITION_STATUSES
-        )
-        .exclude(verification_status__in=EXCLUDED_VERIFICATION)
-        .order_by("-created_date")[:MAX_CONDITIONS]
-    )
-    payload["conditions"] = [
-        _clean(
-            {
-                "ref": builder.add(
-                    "C",
-                    "condition",
-                    condition.external_id,
-                    f"condition:{condition.external_id}",
-                ),
-                "name": _display(condition.code),
-                "category": condition.category,
-                "severity": condition.severity,
-                "status": condition.clinical_status,
-                "verification": condition.verification_status,
-                "note": _truncate(condition.note),
-            }
-        )
-        for condition in conditions
-    ]
-
-    payload["observations"] = [
-        _clean(
-            {
-                "ref": builder.add(
-                    "L",
-                    "observation",
-                    observation.external_id,
-                    f"observation:{observation.external_id}",
-                ),
-                "name": name,
-                "value": value,
-                "interpretation": _display(observation.interpretation),
-                "date": observation.effective_datetime.date().isoformat(),
-            }
-        )
-        for observation, name, value in _observations(patient)
-    ]
-
-    payload["existing_issues"] = [
-        _clean(
-            {
-                "category": issue.category,
-                "severity": issue.severity,
-                "status": issue.status,
-                "note": _truncate(issue.note),
-                "refs": [
-                    builder.by_external_id[resource.resource_id]
-                    for resource in resources
-                    if resource.resource_id in builder.by_external_id
-                ],
-            }
-        )
-        for issue, resources in load_existing_issues(encounter)
-    ]
+    _populate_shared_clinical_context(patient, encounter, builder, payload)
     return CheckContext(payload=_clean(payload), refs=builder.refs, new_refs=new_refs)
+
+
+def build_service_request_context(
+    encounter: Encounter, service_request: ServiceRequest
+) -> CheckContext:
+    patient = encounter.patient
+    builder = _RefBuilder()
+    payload = {
+        "patient": _clean({"age": _age(patient), "gender": patient.gender}),
+        "encounter": _clean({"class": encounter.encounter_class}),
+    }
+
+    ref = builder.add(
+        "N",
+        "service_request",
+        service_request.external_id,
+        f"service_request:{service_request.external_id}",
+    )
+    payload["new_orders"] = [_service_order(ref, service_request)]
+    _populate_shared_clinical_context(patient, encounter, builder, payload)
+    return CheckContext(payload=_clean(payload), refs=builder.refs, new_refs={ref})

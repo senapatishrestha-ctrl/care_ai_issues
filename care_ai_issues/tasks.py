@@ -13,3 +13,15 @@ def check_prescription(prescription_id: int):
         run_check(prescription_id)
     except Exception:
         logger.exception("AI check of prescription %s failed", prescription_id)
+
+
+@shared_task(name="care_ai_issues.check_service_request", ignore_result=True)
+def check_service_request(service_request_id: int):
+    from care_ai_issues.service import run_service_request_check
+
+    try:
+        run_service_request_check(service_request_id)
+    except Exception:
+        logger.exception(
+            "AI check of service request %s failed", service_request_id
+        )
