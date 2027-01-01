@@ -320,7 +320,7 @@ class ContextTests(AiIssuesTestBase):
         self.assertEqual(context.refs["M1"].external_id, aspirin.external_id)
         self.assertEqual(context.refs["A1"].external_id, allergy.external_id)
 
-  from care.emr.models.service_request import ServiceRequest
+from care.emr.models.service_request import ServiceRequest
 from care_ai_issues.context import build_service_request_context
 from care_ai_issues.service import run_service_request_check
 
