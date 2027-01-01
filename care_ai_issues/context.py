@@ -321,19 +321,24 @@ def _observations(patient):
         if len(seen) >= MAX_OBSERVATIONS:
             return
 
-
 def _patient_devices(patient):
-    """Loads implanted/associated patient devices if the Device model exists."""
+    """Loads active devices associated with the patient's encounters."""
     try:
-        from care.emr.models.device import Device
+        from care.emr.models.device import Device, DeviceEncounterHistory
     except ImportError:
         return []
-    if not hasattr(Device, "patient"):
-        return []
-    qs = Device.objects.filter(patient=patient)
-    if hasattr(Device, "status"):
-        qs = qs.exclude(status__in=("inactive", "entered_in_error"))
+    history_device_ids = DeviceEncounterHistory.objects.filter(
+        encounter__patient=patient, end__isnull=True
+    ).values_list("device_id", flat=True)
+    qs = (
+        Device.objects.filter(
+            Q(current_encounter__patient=patient) | Q(id__in=history_device_ids)
+        )
+        .exclude(status__in=("inactive", "entered_in_error"))
+        .distinct()
+    )
     return list(qs.order_by("-created_date")[:MAX_DEVICES])
+
 
 
 def _pregnancy_status(patient, conditions, observations):
@@ -465,7 +470,7 @@ def _populate_shared_clinical_context(
         for observation, name, value in obs_list
     ]
 
-    devices = _patient_devices(patient)
+       devices = _patient_devices(patient)
     if devices:
         payload["devices"] = [
             _clean(
@@ -473,19 +478,21 @@ def _populate_shared_clinical_context(
                     "ref": builder.add(
                         "D",
                         "device",
-                        getattr(device, "external_id", None),
-                        f"device:{getattr(device, 'external_id', device.id)}",
+                        device.external_id,
+                        f"device:{device.external_id}",
                     ),
-                    "name": getattr(device, "registered_name", None)
-                    or _display(getattr(device, "type", None))
-                    or getattr(device, "name", None),
-                    "type": _display(getattr(device, "type", None)),
-                    "status": getattr(device, "status", None),
-                    "note": _truncate(getattr(device, "note", None)),
+                    "name": device.user_friendly_name
+                    or device.registered_name
+                    or device.care_type,
+                    "type": device.care_type,
+                    "manufacturer": device.manufacturer,
+                    "model_number": device.model_number,
+                    "status": device.status,
                 }
             )
             for device in devices
         ]
+
 
     pregnancy = _pregnancy_status(patient, conditions, obs_list)
     if pregnancy:
