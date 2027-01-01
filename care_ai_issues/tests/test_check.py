@@ -369,7 +369,7 @@ class ServiceRequestCheckTests(AiIssuesTestBase):
     def test_mri_with_pacemaker_raises_high_severity_issue(self):
         from care.emr.models.device import Device
 
-               device = baker.make(
+        device = baker.make(
             Device,
             current_encounter=self.encounter,
             facility=self.facility,
@@ -381,6 +381,7 @@ class ServiceRequestCheckTests(AiIssuesTestBase):
             registered_name="Cardiac Pacemaker",
             user_friendly_name="Cardiac Pacemaker",
         )
+
 
         mri = self.create_service_request(title="MRI Brain", code="70551")
         note = (
