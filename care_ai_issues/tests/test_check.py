@@ -319,7 +319,8 @@ class ContextTests(AiIssuesTestBase):
         self.assertEqual(context.new_refs, {"N1"})
         self.assertEqual(context.refs["M1"].external_id, aspirin.external_id)
         self.assertEqual(context.refs["A1"].external_id, allergy.external_id)
-from care.emr.models.service_request import ServiceRequest
+
+  from care.emr.models.service_request import ServiceRequest
 from care_ai_issues.context import build_service_request_context
 from care_ai_issues.service import run_service_request_check
 
@@ -329,6 +330,9 @@ class ServiceRequestCheckTests(AiIssuesTestBase):
         data = {
             "patient": self.patient,
             "encounter": self.encounter,
+            "facility": self.facility,
+            "created_by": self.user,
+            "updated_by": self.user,
             "status": "active",
             "intent": "order",
             "category": "imaging",
@@ -368,6 +372,9 @@ class ServiceRequestCheckTests(AiIssuesTestBase):
         device = baker.make(
             Device,
             patient=self.patient,
+            facility=self.facility,
+            created_by=self.user,
+            updated_by=self.user,
             status="active",
             registered_name="Cardiac Pacemaker",
         )
@@ -410,6 +417,8 @@ class ServiceRequestCheckTests(AiIssuesTestBase):
             "emr.Condition",
             patient=self.patient,
             encounter=self.encounter,
+            created_by=self.user,
+            updated_by=self.user,
             clinical_status="active",
             verification_status="confirmed",
             code={
@@ -455,7 +464,6 @@ class ServiceRequestCheckTests(AiIssuesTestBase):
         with self.mock_sr_model(lambda payload: []):
             self.assertEqual(run_service_request_check(cbc.id), [])
 
-        # Dismissed or already-raised issue is not raised again on re-check.
         note = "**Repeated test warning**\n\nAlready reviewed."
         with self.mock_sr_model(
             lambda payload: [
@@ -484,3 +492,7 @@ class ServiceRequestCheckTests(AiIssuesTestBase):
         ):
             second = run_service_request_check(cbc.id)
         self.assertEqual(second, [])
+
+
+
+
